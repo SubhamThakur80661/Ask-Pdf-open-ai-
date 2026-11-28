@@ -23,7 +23,11 @@ OpCit is a professional full-stack web application that allows users to chat wit
     - Vector store: FAISS (in-memory per session)
     - LLM Chat Completions: Qwen2.5-7B-Instruct (via `huggingface_hub.InferenceClient`), with fallbacks Qwen/Qwen2.5-1.5B-Instruct, HuggingFaceH4/zephyr-7b-beta, microsoft/Phi-3-mini-4k-instruct
 
-## Architecture Diagram (in words)
+## Architecture Diagram
+![LangChain RAG flow](./docs/PDF-LangChain.jpg)
+
+*The original LangChain flow — the app now uses an in-memory FAISS store instead of Pinecone.*
+
 Frontend (React app) sends requests to Backend (FastAPI).
 Backend processes requests:
 1. Receives PDF uploads from Frontend.
