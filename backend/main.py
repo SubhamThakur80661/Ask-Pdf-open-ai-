@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from PyPDF2 import PdfReader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_huggingface import HuggingFaceEndpointEmbeddings
+from langchain_core.embeddings import Embeddings
 from langchain_community.vectorstores import FAISS
 from huggingface_hub import InferenceClient, HfApi
 
@@ -36,6 +36,37 @@ FALLBACK_MODELS = [
     "HuggingFaceH4/zephyr-7b-beta",
     "microsoft/Phi-3-mini-4k-instruct",
 ]
+
+
+class LocalEmbeddings(Embeddings):
+    """Local ONNX embeddings (fastembed) — no API token or credits needed.
+
+    The hosted HF inference endpoint returns 402 once an account's free
+    credits are exhausted, which broke document indexing. Running the
+    same MiniLM model locally makes upload/index/search always work;
+    the HF token is then only needed for answer generation.
+    """
+
+    _model = None
+
+    @classmethod
+    def _get_model(cls):
+        if cls._model is None:
+            from fastembed import TextEmbedding
+
+            logger.info("Loading local embedding model %s", EMBEDDING_MODEL)
+            cls._model = TextEmbedding(model_name=EMBEDDING_MODEL)
+        return cls._model
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        model = self._get_model()
+        return [vec.tolist() for vec in model.embed(texts)]
+
+    def embed_query(self, text: str) -> List[float]:
+        return self.embed_documents([text])[0]
+
+
+_embeddings_singleton = LocalEmbeddings()
 
 
 class DocumentInfo(BaseModel):
@@ -222,10 +253,11 @@ async def upload_documents(
     - Enforce PDF format, max 10 files per session, max 25 MB per file.
     - Extract text per page with PyPDF2, keeping page numbers.
     - Chunk with metadata {doc, doc_id, page}.
-    - Embed via HuggingFaceEndpointEmbeddings and index with FAISS.
+    - Embed locally (fastembed ONNX) and index with FAISS.
     """
     cleanup_expired_sessions()
-    token = get_token(x_hf_token)
+    # Embeddings run locally (fastembed) — no HF token needed for upload/index.
+    token = (x_hf_token or "").strip()
 
     session = sessions.get(session_id)
     if not session:
@@ -341,10 +373,7 @@ async def upload_documents(
 
     # Build / rebuild the FAISS vector store
     try:
-        embeddings = HuggingFaceEndpointEmbeddings(
-            model=EMBEDDING_MODEL,
-            huggingfacehub_api_token=token,
-        )
+        embeddings = _embeddings_singleton
         all_texts = [c.text for c in session.chunks]
         all_metas = [c.metadata for c in session.chunks]
         session.vectorstore = FAISS.from_texts(
@@ -496,6 +525,11 @@ def ask_question(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Invalid Hugging Face API token. Please check your token in Settings.",
                 )
+            if "402" in err_str or "payment required" in err_str:
+                raise HTTPException(
+                    status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                    detail="Hugging Face free inference credits are exhausted for this token. Add a payment method at huggingface.co/settings/billing, or use a token from an account with available credits. Document indexing works without credits; only answer generation needs them.",
+                )
             logger.warning(f"Model {model} failed: {e}. Trying fallback...")
             last_error = e
             continue
@@ -548,10 +582,7 @@ def delete_document(
     # Rebuild vector store or clear if empty
     if session.chunks:
         try:
-            embeddings = HuggingFaceEndpointEmbeddings(
-                model=EMBEDDING_MODEL,
-                huggingfacehub_api_token=token,
-            )
+            embeddings = _embeddings_singleton
             all_texts = [c.text for c in session.chunks]
             all_metas = [c.metadata for c in session.chunks]
             session.vectorstore = FAISS.from_texts(
